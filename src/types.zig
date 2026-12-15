@@ -117,55 +117,128 @@ pub const Accessor = struct {
 
         const buffer_view = gltf.data.buffer_views[accessor.buffer_view.?];
 
-        const offset = (accessor.byte_offset + buffer_view.byte_offset) / @sizeOf(T);
+        const total_offset = accessor.byte_offset + buffer_view.byte_offset;
         const datum_count: usize = accessor.type.componentCount();
-        // When byte_stride is null, data is tightly packed, so stride = datum_count
-        const stride = if (buffer_view.byte_stride) |byte_stride| (byte_stride / @sizeOf(T)) else datum_count;
-
-        const total_count: usize = @intCast(accessor.count);
-
-        const data: [*]const T = @ptrCast(@alignCast(binary.ptr));
+        const byte_stride = buffer_view.byte_stride orelse (datum_count * @sizeOf(T));
+        const start = binary.ptr + total_offset;
 
         return .{
-            .offset = offset,
-            .stride = stride,
-            .total_count = total_count,
+            .start = start,
+            .ptr = start,
+            .end = start + accessor.count * byte_stride,
+            .byte_stride = byte_stride,
             .datum_count = datum_count,
-            .data = data,
-            .current = 0,
+        };
+    }
+
+    /// Zero-overhead typed iterator returning elements by value (e.g. `f32`, `u16`, `[2]f32`, `[3]f32`, `[4]f32`, `[16]f32`).
+    /// Safe for arbitrary `byte_offset` and `byte_stride` alignments.
+    pub fn typedIterator(
+        accessor: Accessor,
+        comptime Element: type,
+        gltf: *const Gltf,
+        binary: []const u8,
+    ) TypedAccessorIterator(Element) {
+        const info = @typeInfo(Element);
+        const Scalar = switch (info) {
+            .array => |arr| arr.child,
+            else => Element,
+        };
+        const expected_components: usize = switch (info) {
+            .array => |arr| arr.len,
+            else => 1,
+        };
+
+        if (ComponentType.fromType(Scalar) != accessor.component_type) {
+            panic(
+                "Mismatch between gltf component '{}' and given element type '{}'.",
+                .{ accessor.component_type, Element },
+            );
+        }
+        if (accessor.type.componentCount() != expected_components) {
+            panic(
+                "Mismatch between gltf accessor type '{}' ({} components) and given element type '{}' ({} components).",
+                .{ accessor.type, accessor.type.componentCount(), Element, expected_components },
+            );
+        }
+        if (accessor.buffer_view == null) {
+            panic("Accessors without buffer_view are not supported yet.", .{});
+        }
+
+        const buffer_view = gltf.data.buffer_views[accessor.buffer_view.?];
+        const total_offset = accessor.byte_offset + buffer_view.byte_offset;
+        const byte_stride = buffer_view.byte_stride orelse @sizeOf(Element);
+        const start = binary.ptr + total_offset;
+
+        return .{
+            .start = start,
+            .ptr = start,
+            .end = start + accessor.count * byte_stride,
+            .byte_stride = byte_stride,
         };
     }
 };
 
-/// Iterator over accessor elements
+/// Iterator over accessor elements (pointer-incrementing, zero multiplication per step).
 pub fn AccessorIterator(comptime T: type) type {
     return struct {
-        offset: usize,
-        stride: usize,
-        total_count: usize,
+        start: [*]const u8,
+        ptr: [*]const u8,
+        end: [*]const u8,
+        byte_stride: usize,
         datum_count: usize,
-        data: [*]const T,
-
-        current: usize,
 
         /// Returns the next element of the accessor, or null if iteration is done.
-        pub fn next(self: *@This()) ?[]const T {
-            if (self.current >= self.total_count) return null;
+        pub inline fn next(self: *@This()) ?[]const T {
+            if (self.ptr == self.end) return null;
 
-            const slice = (self.data + self.offset + self.current * self.stride)[0..self.datum_count];
-            self.current += 1;
-            return slice;
+            const typed_ptr: [*]const T = @ptrCast(@alignCast(self.ptr));
+            self.ptr += self.byte_stride;
+            return typed_ptr[0..self.datum_count];
         }
 
-        /// Returns the next element of the accessor, or null if iteration is done. Does not change self.current.
-        pub fn peek(self: *const @This()) ?[]const T {
-            var copy = self.*;
-            return copy.next();
+        /// Returns the next element of the accessor, or null if iteration is done. Does not advance the iterator.
+        pub inline fn peek(self: *const @This()) ?[]const T {
+            if (self.ptr == self.end) return null;
+
+            const typed_ptr: [*]const T = @ptrCast(@alignCast(self.ptr));
+            return typed_ptr[0..self.datum_count];
         }
 
-        /// Resets the iterator to the first element
-        pub fn reset(self: *@This()) void {
-            self.current = 0;
+        /// Resets the iterator to the first element.
+        pub inline fn reset(self: *@This()) void {
+            self.ptr = self.start;
+        }
+    };
+}
+
+/// High-performance typed iterator returning fixed-size elements (`f32`, `[3]f32`, `[4]f32`, `u32`, etc.) by value.
+pub fn TypedAccessorIterator(comptime Element: type) type {
+    return struct {
+        start: [*]const u8,
+        ptr: [*]const u8,
+        end: [*]const u8,
+        byte_stride: usize,
+
+        pub inline fn next(self: *@This()) ?Element {
+            if (self.ptr == self.end) return null;
+
+            var value: Element = undefined;
+            @memcpy(std.mem.asBytes(&value), self.ptr[0..@sizeOf(Element)]);
+            self.ptr += self.byte_stride;
+            return value;
+        }
+
+        pub inline fn peek(self: *const @This()) ?Element {
+            if (self.ptr == self.end) return null;
+
+            var value: Element = undefined;
+            @memcpy(std.mem.asBytes(&value), self.ptr[0..@sizeOf(Element)]);
+            return value;
+        }
+
+        pub inline fn reset(self: *@This()) void {
+            self.ptr = self.start;
         }
     };
 }

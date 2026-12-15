@@ -1,13 +1,15 @@
-///
-/// glTF™ 2.0 Specification is available here:
+﻿///
+/// glTFв„ў 2.0 Specification is available here:
 /// https://www.khronos.org/registry/glTF/specs/2.0/glTF-2.0.html
 ///
 const Gltf = @This();
 
 const std = @import("std");
+const builtin = @import("builtin");
 const simdjson = @import("simdjson");
 const helpers = @import("helpers.zig");
 const types = @import("types.zig");
+const tape_parser_mod = @import("tape_parser.zig");
 
 const mem = std.mem;
 const math = std.math;
@@ -37,6 +39,8 @@ pub const Texture = types.Texture;
 pub const Accessor = types.Accessor;
 pub const AccessorType = types.AccessorType;
 pub const AccessorIterator = types.AccessorIterator;
+pub const TypedAccessorIterator = types.TypedAccessorIterator;
+pub const TapeParser = simdjson.TapeParser;
 pub const BufferView = types.BufferView;
 pub const Buffer = types.Buffer;
 pub const Primitive = types.Primitive;
@@ -89,32 +93,53 @@ pub fn init(allocator: Allocator) Gltf {
 
     return Gltf{
         .arena = arena,
-        .data = .{
-            .asset = Asset{ .version = "Undefined" },
-            .scenes = &[_]Scene{},
-            .nodes = &[_]Node{},
-            .cameras = &[_]Camera{},
-            .meshes = &[_]Mesh{},
-            .materials = &[_]Material{},
-            .skins = &[_]Skin{},
-            .samplers = &[_]TextureSampler{},
-            .images = &[_]Image{},
-            .animations = &[_]Animation{},
-            .textures = &[_]Texture{},
-            .accessors = &[_]Accessor{},
-            .buffer_views = &[_]BufferView{},
-            .buffers = &[_]Buffer{},
-            .lights = &[_]Light{},
-        },
+        .data = emptyData(),
     };
+}
+
+fn emptyData() Data {
+    return .{
+        .asset = Asset{ .version = "Undefined" },
+        .scenes = &[_]Scene{},
+        .nodes = &[_]Node{},
+        .cameras = &[_]Camera{},
+        .meshes = &[_]Mesh{},
+        .materials = &[_]Material{},
+        .skins = &[_]Skin{},
+        .samplers = &[_]TextureSampler{},
+        .images = &[_]Image{},
+        .animations = &[_]Animation{},
+        .textures = &[_]Texture{},
+        .accessors = &[_]Accessor{},
+        .buffer_views = &[_]BufferView{},
+        .buffers = &[_]Buffer{},
+        .lights = &[_]Light{},
+    };
+}
+
+/// Reset parsed data while retaining arena capacity for fast batch loading.
+pub fn reset(self: *Gltf) void {
+    _ = self.arena.reset(.retain_capacity);
+    self.data = emptyData();
+    self.glb_binary = null;
 }
 
 /// Fill data by parsing a glTF file's buffer.
 pub fn parse(self: *Gltf, file_buffer: []align(4) const u8) !void {
     if (isGlb(file_buffer)) {
-        try self.parseGlb(file_buffer);
+        try self.parseGlb(file_buffer, null);
     } else {
-        try self.parseGltfJson(file_buffer);
+        try self.parseGltfJson(file_buffer, null);
+    }
+}
+
+/// Fill data by parsing a glTF/GLB buffer while reusing an existing `simdjson.TapeParser`
+/// to avoid recreating the SIMD parser and its internal buffers across multiple files.
+pub fn parseWithParser(self: *Gltf, file_buffer: []align(4) const u8, tape_parser: TapeParser) !void {
+    if (isGlb(file_buffer)) {
+        try self.parseGlb(file_buffer, tape_parser);
+    } else {
+        try self.parseGltfJson(file_buffer, tape_parser);
     }
 }
 
@@ -182,6 +207,126 @@ pub fn debugPrint(self: *const Gltf) void {
     }
 }
 
+/// Zero-copy O(1) view into a tightly-packed, properly-aligned glTF BufferView.
+/// Returns `null` if the buffer view is interleaved (`byte_stride` != element byte size),
+/// unaligned for `T`, or on a big-endian host.
+pub fn getSliceFromBufferView(
+    self: *const Gltf,
+    comptime T: type,
+    accessor: Accessor,
+    binary: []const u8,
+) ?[]const T {
+    if (builtin.cpu.arch.endian() != .little) return null;
+
+    if (ComponentType.fromType(T) != accessor.component_type) {
+        panic(
+            "Mismatch between gltf component '{}' and given type '{}'.",
+            .{ accessor.component_type, T },
+        );
+    }
+
+    const bv_index = accessor.buffer_view orelse {
+        panic("Accessors without buffer_view are not supported yet.", .{});
+    };
+    const buffer_view = self.data.buffer_views[bv_index];
+    const datum_count = accessor.type.componentCount();
+    const elem_bytes = datum_count * @sizeOf(T);
+
+    if (buffer_view.byte_stride) |stride| {
+        if (stride != elem_bytes) return null;
+    }
+
+    const total_offset = accessor.byte_offset + buffer_view.byte_offset;
+    const base_ptr = binary.ptr + total_offset;
+    if (@intFromPtr(base_ptr) % @alignOf(T) != 0) return null;
+
+    const total_elems = accessor.count * datum_count;
+    const typed_ptr: [*]const T = @ptrCast(@alignCast(base_ptr));
+    return typed_ptr[0..total_elems];
+}
+
+/// Fill a caller-provided slice `dst` with data from a glTF BufferView through a given Accessor.
+/// Uses a single bulk `@memcpy` for tightly packed data and `comptime`-specialized byte-strided loops otherwise.
+pub fn getDataFromBufferViewInto(
+    self: *const Gltf,
+    comptime T: type,
+    dst: []T,
+    accessor: Accessor,
+    binary: []const u8,
+) void {
+    if (ComponentType.fromType(T) != accessor.component_type) {
+        panic(
+            "Mismatch between gltf component '{}' and given type '{}'.",
+            .{ accessor.component_type, T },
+        );
+    }
+
+    const bv_index = accessor.buffer_view orelse {
+        panic("Accessors without buffer_view are not supported yet.", .{});
+    };
+    const buffer_view = self.data.buffer_views[bv_index];
+
+    const total_offset = accessor.byte_offset + buffer_view.byte_offset;
+    const total_count = accessor.count;
+    const datum_count = accessor.type.componentCount();
+    const total_elems = total_count * datum_count;
+    assert(dst.len == total_elems);
+
+    if (total_elems == 0) return;
+
+    const elem_bytes = datum_count * @sizeOf(T);
+    const byte_stride = buffer_view.byte_stride orelse elem_bytes;
+    const src_bytes = binary[total_offset..];
+
+    if (byte_stride == elem_bytes) {
+        @memcpy(mem.sliceAsBytes(dst), src_bytes[0 .. total_elems * @sizeOf(T)]);
+    } else {
+        switch (accessor.type) {
+            .scalar => copyStrided(T, 1, dst, src_bytes, total_count, byte_stride),
+            .vec2 => copyStrided(T, 2, dst, src_bytes, total_count, byte_stride),
+            .vec3 => copyStrided(T, 3, dst, src_bytes, total_count, byte_stride),
+            .vec4, .mat2x2 => copyStrided(T, 4, dst, src_bytes, total_count, byte_stride),
+            .mat3x3 => copyStrided(T, 9, dst, src_bytes, total_count, byte_stride),
+            .mat4x4 => copyStrided(T, 16, dst, src_bytes, total_count, byte_stride),
+        }
+    }
+
+    if (comptime builtin.cpu.arch.endian() == .big and @sizeOf(T) > 1) {
+        for (dst) |*v| {
+            v.* = swapEndianValue(T, v.*);
+        }
+    }
+}
+
+fn copyStrided(
+    comptime T: type,
+    comptime N: usize,
+    dst: []T,
+    src_bytes: []const u8,
+    count: usize,
+    byte_stride: usize,
+) void {
+    const elem_bytes = N * @sizeOf(T);
+    var src_ptr = src_bytes.ptr;
+    var dst_ptr = dst.ptr;
+    for (0..count) |_| {
+        @memcpy(mem.sliceAsBytes(dst_ptr[0..N]), src_ptr[0..elem_bytes]);
+        src_ptr += byte_stride;
+        dst_ptr += N;
+    }
+}
+
+fn swapEndianValue(comptime T: type, value: T) T {
+    return switch (@typeInfo(T)) {
+        .float => |f| blk: {
+            const Int = std.meta.Int(.unsigned, f.bits);
+            break :blk @bitCast(@byteSwap(@as(Int, @bitCast(value))));
+        },
+        .int => @byteSwap(value),
+        else => value,
+    };
+}
+
 /// Retrieve actual data from a glTF BufferView through a given glTF Accessor.
 /// Note: This library won't pull to memory the binary buffer corresponding
 /// to the BufferView.
@@ -192,37 +337,219 @@ pub fn getDataFromBufferView(
     accessor: Accessor,
     binary: []const u8,
 ) std.mem.Allocator.Error![]T {
-    if (ComponentType.fromType(T) != accessor.component_type) {
-        panic(
-            "Mismatch between gltf component '{}' and given type '{}'.",
-            .{ accessor.component_type, T },
-        );
-    }
+    const total_elems = accessor.count * accessor.type.componentCount();
+    const out = try allocator.alloc(T, total_elems);
+    self.getDataFromBufferViewInto(T, out, accessor, binary);
+    return out;
+}
 
-    if (accessor.buffer_view == null) {
+/// SIMD-accelerated decoding of an accessor's components into `f32`, supporting
+/// `f32`, `u8`, `i8`, `u16`, `i16` (both normalized per glTF 2.0 spec and unnormalized).
+pub fn readNormalizedF32(
+    self: *const Gltf,
+    allocator: Allocator,
+    accessor: Accessor,
+    binary: []const u8,
+) Allocator.Error![]f32 {
+    const total_elems = accessor.count * accessor.type.componentCount();
+    const out = try allocator.alloc(f32, total_elems);
+    self.readNormalizedF32Into(out, accessor, binary);
+    return out;
+}
+
+/// SIMD-accelerated decoding into a caller-provided `[]f32` buffer.
+pub fn readNormalizedF32Into(
+    self: *const Gltf,
+    dst: []f32,
+    accessor: Accessor,
+    binary: []const u8,
+) void {
+    const bv_index = accessor.buffer_view orelse {
         panic("Accessors without buffer_view are not supported yet.", .{});
-    }
+    };
+    const buffer_view = self.data.buffer_views[bv_index];
+    const datum_count = accessor.type.componentCount();
+    const total_elems = accessor.count * datum_count;
+    assert(dst.len == total_elems);
+    if (total_elems == 0) return;
 
-    const buffer_view = self.data.buffer_views[accessor.buffer_view.?];
+    if (accessor.component_type == .float) {
+        self.getDataFromBufferViewInto(f32, dst, accessor, binary);
+        return;
+    }
 
     const total_offset = accessor.byte_offset + buffer_view.byte_offset;
+    const comp_size = accessor.component_type.byteSize();
+    const elem_bytes = datum_count * comp_size;
+    const byte_stride = buffer_view.byte_stride orelse elem_bytes;
+    const src_bytes = binary[total_offset..];
+    const norm = accessor.normalized;
 
-    const stride = if (buffer_view.byte_stride) |byte_stride| (byte_stride / @sizeOf(T)) else accessor.type.componentCount();
-
-    const total_count = accessor.count;
-    const datum_count = accessor.type.componentCount();
-
-    const data = @as([]const T, @ptrCast(@alignCast(binary[total_offset..])));
-    var list = try ArrayList(T).initCapacity(allocator, total_count * datum_count);
-    defer list.deinit(allocator);
-
-    var current_count: usize = 0;
-    while (current_count < total_count) : (current_count += 1) {
-        const slice = data[current_count * stride ..][0..datum_count];
-        list.appendSliceAssumeCapacity(slice);
+    if (byte_stride == elem_bytes and comptime builtin.cpu.arch.endian() == .little) {
+        switch (accessor.component_type) {
+            .unsigned_byte => decodeTightIntToF32(u8, 16, dst, src_bytes, norm, 1.0 / 255.0, false),
+            .byte => decodeTightIntToF32(i8, 16, dst, src_bytes, norm, 1.0 / 127.0, true),
+            .unsigned_short => decodeTightIntToF32(u16, 8, dst, src_bytes, norm, 1.0 / 65535.0, false),
+            .short => decodeTightIntToF32(i16, 8, dst, src_bytes, norm, 1.0 / 32767.0, true),
+            .unsigned_integer => decodeTightIntToF32(u32, 8, dst, src_bytes, false, 1.0, false),
+            .float => unreachable,
+        }
+        return;
     }
 
-    return try list.toOwnedSlice(allocator);
+    // Strided (or big-endian) fallback.
+    var src_ptr = src_bytes.ptr;
+    var out_idx: usize = 0;
+    for (0..accessor.count) |_| {
+        var c: usize = 0;
+        while (c < datum_count) : (c += 1) {
+            const p = src_ptr + c * comp_size;
+            dst[out_idx] = switch (accessor.component_type) {
+                .unsigned_byte => blk: {
+                    const v: f32 = @floatFromInt(p[0]);
+                    break :blk if (norm) v * (1.0 / 255.0) else v;
+                },
+                .byte => blk: {
+                    const raw: i8 = @bitCast(p[0]);
+                    const v: f32 = @floatFromInt(raw);
+                    break :blk if (norm) @max(v * (1.0 / 127.0), -1.0) else v;
+                },
+                .unsigned_short => blk: {
+                    const raw = mem.readInt(u16, p[0..2], .little);
+                    const v: f32 = @floatFromInt(raw);
+                    break :blk if (norm) v * (1.0 / 65535.0) else v;
+                },
+                .short => blk: {
+                    const raw = mem.readInt(i16, p[0..2], .little);
+                    const v: f32 = @floatFromInt(raw);
+                    break :blk if (norm) @max(v * (1.0 / 32767.0), -1.0) else v;
+                },
+                .unsigned_integer => @floatFromInt(mem.readInt(u32, p[0..4], .little)),
+                .float => unreachable,
+            };
+            out_idx += 1;
+        }
+        src_ptr += byte_stride;
+    }
+}
+
+fn decodeTightIntToF32(
+    comptime SrcT: type,
+    comptime VLen: usize,
+    dst: []f32,
+    src_bytes: []const u8,
+    normalized: bool,
+    comptime scale: f32,
+    comptime clamp_signed: bool,
+) void {
+    const VecSrc = @Vector(VLen, SrcT);
+    const VecF32 = @Vector(VLen, f32);
+    const scale_vec: VecF32 = @splat(scale);
+    const neg_one: VecF32 = @splat(-1.0);
+    const chunk_bytes = VLen * @sizeOf(SrcT);
+
+    var i: usize = 0;
+    const total = dst.len;
+    while (i + VLen <= total) : (i += VLen) {
+        var chunk: [VLen]SrcT = undefined;
+        @memcpy(mem.sliceAsBytes(&chunk), src_bytes[i * @sizeOf(SrcT) ..][0..chunk_bytes]);
+        const v_src: VecSrc = chunk;
+        var v_f32: VecF32 = @floatFromInt(v_src);
+        if (normalized) {
+            v_f32 *= scale_vec;
+            if (clamp_signed) v_f32 = @max(v_f32, neg_one);
+        }
+        dst[i..][0..VLen].* = v_f32;
+    }
+
+    while (i < total) : (i += 1) {
+        var raw: SrcT = undefined;
+        @memcpy(mem.asBytes(&raw), src_bytes[i * @sizeOf(SrcT) ..][0..@sizeOf(SrcT)]);
+        var v: f32 = @floatFromInt(raw);
+        if (normalized) {
+            v *= scale;
+            if (clamp_signed) v = @max(v, -1.0);
+        }
+        dst[i] = v;
+    }
+}
+
+/// SIMD-accelerated decoding of index accessors (`u8`, `u16`, or `u32`) into `[]u32`.
+pub fn readIndicesU32(
+    self: *const Gltf,
+    allocator: Allocator,
+    accessor: Accessor,
+    binary: []const u8,
+) Allocator.Error![]u32 {
+    const out = try allocator.alloc(u32, accessor.count);
+    self.readIndicesU32Into(out, accessor, binary);
+    return out;
+}
+
+/// SIMD-accelerated index widening into a caller-provided `[]u32` buffer.
+pub fn readIndicesU32Into(
+    self: *const Gltf,
+    dst: []u32,
+    accessor: Accessor,
+    binary: []const u8,
+) void {
+    assert(accessor.type == .scalar);
+    assert(dst.len == accessor.count);
+    if (dst.len == 0) return;
+
+    if (accessor.component_type == .unsigned_integer) {
+        self.getDataFromBufferViewInto(u32, dst, accessor, binary);
+        return;
+    }
+
+    const bv_index = accessor.buffer_view orelse {
+        panic("Accessors without buffer_view are not supported yet.", .{});
+    };
+    const buffer_view = self.data.buffer_views[bv_index];
+    const total_offset = accessor.byte_offset + buffer_view.byte_offset;
+    const comp_size = accessor.component_type.byteSize();
+    const byte_stride = buffer_view.byte_stride orelse comp_size;
+    const src_bytes = binary[total_offset..];
+
+    if (byte_stride == comp_size and comptime builtin.cpu.arch.endian() == .little) {
+        switch (accessor.component_type) {
+            .unsigned_byte => widenTightIndices(u8, 16, dst, src_bytes),
+            .unsigned_short => widenTightIndices(u16, 8, dst, src_bytes),
+            else => panic("Unsupported index component type '{}'.", .{accessor.component_type}),
+        }
+        return;
+    }
+
+    var src_ptr = src_bytes.ptr;
+    for (dst) |*out_val| {
+        out_val.* = switch (accessor.component_type) {
+            .unsigned_byte => src_ptr[0],
+            .unsigned_short => mem.readInt(u16, src_ptr[0..2], .little),
+            else => panic("Unsupported index component type '{}'.", .{accessor.component_type}),
+        };
+        src_ptr += byte_stride;
+    }
+}
+
+fn widenTightIndices(comptime SrcT: type, comptime VLen: usize, dst: []u32, src_bytes: []const u8) void {
+    const VecSrc = @Vector(VLen, SrcT);
+    const VecU32 = @Vector(VLen, u32);
+    const chunk_bytes = VLen * @sizeOf(SrcT);
+
+    var i: usize = 0;
+    const total = dst.len;
+    while (i + VLen <= total) : (i += VLen) {
+        var chunk: [VLen]SrcT = undefined;
+        @memcpy(mem.sliceAsBytes(&chunk), src_bytes[i * @sizeOf(SrcT) ..][0..chunk_bytes]);
+        const v_src: VecSrc = chunk;
+        const v_u32: VecU32 = v_src;
+        dst[i..][0..VLen].* = v_u32;
+    }
+    while (i < total) : (i += 1) {
+        var raw: SrcT = undefined;
+        @memcpy(mem.asBytes(&raw), src_bytes[i * @sizeOf(SrcT) ..][0..@sizeOf(SrcT)]);
+        dst[i] = raw;
+    }
 }
 
 pub fn deinit(self: *Gltf) void {
@@ -271,7 +598,7 @@ fn isGlb(glb_buffer: []align(4) const u8) bool {
     return fields[0] == GLB_MAGIC_NUMBER;
 }
 
-fn parseGlb(self: *Gltf, glb_buffer: []align(4) const u8) !void {
+fn parseGlb(self: *Gltf, glb_buffer: []align(4) const u8, tape_parser: ?TapeParser) !void {
     const GLB_CHUNK_TYPE_JSON: u32 = 0x4E4F534A; // 'JSON' in ASCII.
     const GLB_CHUNK_TYPE_BIN: u32 = 0x004E4942; // 'BIN' in ASCII.
 
@@ -325,7 +652,7 @@ fn parseGlb(self: *Gltf, glb_buffer: []align(4) const u8) !void {
         break :blk json_buffer;
     };
 
-    const binary_buffer = blk: {
+    const binary_buffer: ?[]align(4) const u8 = if (index < total_length) blk: {
         const fields_index = index / @sizeOf(u32);
 
         const binary_bytes = fields[fields_index];
@@ -344,434 +671,28 @@ fn parseGlb(self: *Gltf, glb_buffer: []align(4) const u8) !void {
 
         index = end;
         break :blk binary;
-    };
+    } else null;
 
-    try self.parseGltfJson(json_buffer);
+    try self.parseGltfJson(json_buffer, tape_parser);
     self.glb_binary = binary_buffer;
 
-    const buffer_views = self.data.buffer_views;
+    if (binary_buffer) |bin| {
+        const buffer_views = self.data.buffer_views;
 
-    for (self.data.images) |*image| {
-        if (image.buffer_view) |buffer_view_index| {
-            const buffer_view = buffer_views[buffer_view_index];
-            const start = buffer_view.byte_offset;
-            const end = start + buffer_view.byte_length;
-            image.data = binary_buffer[start..end];
+        for (self.data.images) |*image| {
+            if (image.buffer_view) |buffer_view_index| {
+                const buffer_view = buffer_views[buffer_view_index];
+                const start = buffer_view.byte_offset;
+                const end = start + buffer_view.byte_length;
+                image.data = bin[start..end];
+            }
         }
     }
 }
 
-fn parseGltfJson(self: *Gltf, gltf_json: []const u8) !void {
+fn parseGltfJson(self: *Gltf, gltf_json: []const u8, tape_parser: ?TapeParser) !void {
     const alloc = self.arena.allocator();
-
-    const raw = try simdjson.parseFromSliceLeaky(RawGltf, alloc, gltf_json, .{
-        .ignore_unknown_fields = true,
-    });
-
-    if (raw.asset) |raw_asset| {
-        self.data.asset = .{
-            .version = raw_asset.version orelse panic("Asset's version is missing.", .{}),
-            .generator = raw_asset.generator,
-            .copyright = raw_asset.copyright,
-            .extras = if (raw_asset.extras) |e| e.object else null,
-        };
-    }
-
-    if (raw.nodes.len > 0) {
-        self.data.nodes = try alloc.alloc(Node, raw.nodes.len);
-        for (raw.nodes, 0..) |item, index| {
-            var node = Node{
-                .name = item.name,
-                .mesh = item.mesh,
-                .camera = item.camera,
-                .skin = item.skin,
-                .children = item.children,
-                .rotation = item.rotation,
-                .translation = item.translation,
-                .scale = item.scale,
-                .matrix = item.matrix,
-                .extras = if (item.extras) |e| e.object else null,
-            };
-
-            if (item.extensions) |ext| {
-                if (ext.KHR_lights_punctual) |lp| {
-                    node.light = lp.light;
-                }
-            }
-
-            self.data.nodes[index] = node;
-        }
-    }
-
-    if (raw.cameras.len > 0) {
-        self.data.cameras = try alloc.alloc(Camera, raw.cameras.len);
-        for (raw.cameras, 0..) |item, i| {
-            var camera = Camera{
-                .name = item.name,
-                .type = undefined,
-                .extras = if (item.extras) |e| e.object else null,
-            };
-
-            if (item.type) |cam_type| {
-                if (mem.eql(u8, cam_type, "perspective")) {
-                    const p = item.perspective orelse panic("Camera's perspective value is missing.", .{});
-                    camera.type = .{
-                        .perspective = .{
-                            .aspect_ratio = p.aspectRatio,
-                            .yfov = p.yfov orelse panic("Camera's perspective yfov is missing.", .{}),
-                            .zfar = p.zfar,
-                            .znear = p.znear orelse panic("Camera's perspective znear is missing.", .{}),
-                        },
-                    };
-                } else if (mem.eql(u8, cam_type, "orthographic")) {
-                    const o = item.orthographic orelse panic("Camera's orthographic value is missing.", .{});
-                    camera.type = .{
-                        .orthographic = .{
-                            .xmag = o.xmag orelse panic("Camera's orthographic xmag is missing.", .{}),
-                            .ymag = o.ymag orelse panic("Camera's orthographic ymag is missing.", .{}),
-                            .zfar = o.zfar orelse panic("Camera's orthographic zfar is missing.", .{}),
-                            .znear = o.znear orelse panic("Camera's orthographic znear is missing.", .{}),
-                        },
-                    };
-                } else {
-                    panic("Camera's type must be perspective or orthographic.", .{});
-                }
-            }
-
-            self.data.cameras[i] = camera;
-        }
-    }
-
-    if (raw.skins.len > 0) {
-        self.data.skins = try alloc.alloc(Skin, raw.skins.len);
-        for (raw.skins, 0..) |item, i| {
-            self.data.skins[i] = .{
-                .name = item.name,
-                .joints = item.joints,
-                .skeleton = item.skeleton,
-                .inverse_bind_matrices = item.inverseBindMatrices,
-                .extras = if (item.extras) |e| e.object else null,
-            };
-        }
-    }
-
-    if (raw.meshes.len > 0) {
-        self.data.meshes = try alloc.alloc(Mesh, raw.meshes.len);
-        for (raw.meshes, 0..) |item, i| {
-            var mesh = Mesh{
-                .name = item.name,
-                .extras = if (item.extras) |e| e.object else null,
-            };
-
-            if (item.primitives.len > 0) {
-                mesh.primitives = try alloc.alloc(Primitive, item.primitives.len);
-                for (item.primitives, 0..) |prim_item, prim_index| {
-                    mesh.primitives[prim_index] = .{
-                        .mode = prim_item.mode,
-                        .indices = prim_item.indices,
-                        .material = prim_item.material,
-                        .attributes = prim_item.attributes.items,
-                        .extras = if (prim_item.extras) |e| e.object else null,
-                    };
-                }
-            }
-
-            self.data.meshes[i] = mesh;
-        }
-    }
-
-    if (raw.accessors.len > 0) {
-        self.data.accessors = try alloc.alloc(Accessor, raw.accessors.len);
-        for (raw.accessors, 0..) |item, i| {
-            const raw_type = item.type orelse panic("Accessor's type is missing.", .{});
-            const accessor_type: AccessorType = parseAccessorType(raw_type);
-
-            self.data.accessors[i] = .{
-                .component_type = item.componentType orelse panic("Accessor's componentType is missing.", .{}),
-                .count = item.count orelse panic("Accessor's count is missing.", .{}),
-                .type = accessor_type,
-                .normalized = item.normalized,
-                .buffer_view = item.bufferView,
-                .byte_offset = item.byteOffset,
-                .extras = if (item.extras) |e| e.object else null,
-            };
-        }
-    }
-
-    if (raw.bufferViews.len > 0) {
-        self.data.buffer_views = try alloc.alloc(BufferView, raw.bufferViews.len);
-        for (raw.bufferViews, 0..) |item, i| {
-            self.data.buffer_views[i] = .{
-                .buffer = item.buffer orelse undefined,
-                .byte_length = item.byteLength orelse undefined,
-                .byte_offset = item.byteOffset,
-                .byte_stride = item.byteStride,
-                .target = item.target,
-                .extras = if (item.extras) |e| e.object else null,
-            };
-        }
-    }
-
-    if (raw.buffers.len > 0) {
-        self.data.buffers = try alloc.alloc(Buffer, raw.buffers.len);
-        for (raw.buffers, 0..) |item, i| {
-            self.data.buffers[i] = .{
-                .uri = item.uri,
-                .byte_length = item.byteLength orelse panic("Buffer's byteLength is missing.", .{}),
-                .extras = if (item.extras) |e| e.object else null,
-            };
-        }
-    }
-
-    self.data.scene = raw.scene;
-
-    if (raw.scenes.len > 0) {
-        self.data.scenes = try alloc.alloc(Scene, raw.scenes.len);
-        for (raw.scenes, 0..) |item, i| {
-            self.data.scenes[i] = .{
-                .name = item.name,
-                .nodes = item.nodes,
-                .extras = if (item.extras) |e| e.object else null,
-            };
-        }
-    }
-
-    if (raw.materials.len > 0) {
-        self.data.materials = try alloc.alloc(Material, raw.materials.len);
-        for (raw.materials, 0..) |item, mat_index| {
-            var material = Material{
-                .name = item.name,
-                .is_double_sided = item.doubleSided,
-                .alpha_cutoff = item.alphaCutoff,
-                .emissive_factor = item.emissiveFactor,
-                .extras = if (item.extras) |e| e.object else null,
-            };
-
-            if (item.pbrMetallicRoughness) |pbr| {
-                material.metallic_roughness = .{
-                    .base_color_factor = pbr.baseColorFactor,
-                    .metallic_factor = pbr.metallicFactor,
-                    .roughness_factor = pbr.roughnessFactor,
-                    .base_color_texture = if (pbr.baseColorTexture) |t| .{
-                        .index = t.index orelse undefined,
-                        .texcoord = t.texCoord,
-                    } else null,
-                    .metallic_roughness_texture = if (pbr.metallicRoughnessTexture) |t| .{
-                        .index = t.index orelse undefined,
-                        .texcoord = t.texCoord,
-                    } else null,
-                };
-            }
-
-            if (item.normalTexture) |nt| {
-                material.normal_texture = .{
-                    .index = nt.index orelse undefined,
-                    .texcoord = nt.texCoord,
-                    .scale = nt.scale,
-                };
-            }
-
-            if (item.emissiveTexture) |et| {
-                material.emissive_texture = .{
-                    .index = et.index orelse undefined,
-                    .texcoord = et.texCoord,
-                };
-            }
-
-            if (item.occlusionTexture) |ot| {
-                material.occlusion_texture = .{
-                    .index = ot.index orelse undefined,
-                    .texcoord = ot.texCoord,
-                    .strength = ot.strength,
-                };
-            }
-
-            if (item.alphaMode) |alpha_mode| {
-                if (mem.eql(u8, alpha_mode, "OPAQUE")) {
-                    material.alpha_mode = .@"opaque";
-                } else if (mem.eql(u8, alpha_mode, "MASK")) {
-                    material.alpha_mode = .mask;
-                } else if (mem.eql(u8, alpha_mode, "BLEND")) {
-                    material.alpha_mode = .blend;
-                }
-            }
-
-            if (item.extensions) |ext| {
-                if (ext.KHR_materials_emissive_strength) |es| {
-                    material.emissive_strength = es.emissiveStrength;
-                }
-                if (ext.KHR_materials_ior) |ior| {
-                    material.ior = ior.ior;
-                }
-                if (ext.KHR_materials_transmission) |tr| {
-                    material.transmission_factor = tr.transmissionFactor;
-                    if (tr.transmissionTexture) |t| {
-                        material.transmission_texture = .{
-                            .index = t.index orelse undefined,
-                            .texcoord = t.texCoord,
-                        };
-                    }
-                }
-                if (ext.KHR_materials_volume) |vol| {
-                    material.thickness_factor = vol.thicknessFactor;
-                    if (vol.thicknessTexture) |t| {
-                        material.thickness_texture = .{
-                            .index = t.index orelse undefined,
-                            .texcoord = t.texCoord,
-                        };
-                    }
-                    material.attenuation_distance = vol.attenuationDistance;
-                    material.attenuation_color = vol.attenuationColor;
-                }
-                if (ext.KHR_materials_dispersion) |disp| {
-                    material.dispersion = disp.dispersion;
-                }
-            }
-
-            self.data.materials[mat_index] = material;
-        }
-    }
-
-    if (raw.textures.len > 0) {
-        self.data.textures = try alloc.alloc(Texture, raw.textures.len);
-        for (raw.textures, 0..) |item, i| {
-            var texture = Texture{
-                .source = item.source,
-                .sampler = item.sampler,
-                .extras = if (item.extras) |e| e.object else null,
-            };
-
-            if (item.extensions) |ext| {
-                if (ext.EXT_texture_webp) |webp| {
-                    if (webp.source) |src| {
-                        texture.extensions.EXT_texture_webp = .{ .source = src };
-                    }
-                }
-            }
-
-            self.data.textures[i] = texture;
-        }
-    }
-
-    if (raw.animations.len > 0) {
-        self.data.animations = try alloc.alloc(Animation, raw.animations.len);
-        for (raw.animations, 0..) |item, i| {
-            var animation = Animation{
-                .name = item.name,
-                .extras = if (item.extras) |e| e.object else null,
-            };
-
-            if (item.samplers.len > 0) {
-                animation.samplers = try alloc.alloc(AnimationSampler, item.samplers.len);
-                for (item.samplers, 0..) |sampler_item, sampler_index| {
-                    var interpolation: Interpolation = .linear;
-                    if (sampler_item.interpolation) |interp| {
-                        if (mem.eql(u8, interp, "LINEAR")) {
-                            interpolation = .linear;
-                        } else if (mem.eql(u8, interp, "STEP")) {
-                            interpolation = .step;
-                        } else if (mem.eql(u8, interp, "CUBICSPLINE")) {
-                            interpolation = .cubicspline;
-                        }
-                    }
-
-                    animation.samplers[sampler_index] = .{
-                        .input = sampler_item.input orelse panic("Animation sampler's input is missing.", .{}),
-                        .output = sampler_item.output orelse panic("Animation sampler's output is missing.", .{}),
-                        .interpolation = interpolation,
-                        .extras = if (sampler_item.extras) |e| e.object else null,
-                    };
-                }
-            }
-
-            if (item.channels.len > 0) {
-                animation.channels = try alloc.alloc(Channel, item.channels.len);
-                for (item.channels, 0..) |channel_item, channel_index| {
-                    const target_item = channel_item.target orelse panic("Animation channel's target is missing.", .{});
-                    const path = target_item.path orelse panic("Animation target's path/property is missing.", .{});
-                    const property: TargetProperty = if (mem.eql(u8, path, "translation"))
-                        .translation
-                    else if (mem.eql(u8, path, "rotation"))
-                        .rotation
-                    else if (mem.eql(u8, path, "scale"))
-                        .scale
-                    else if (mem.eql(u8, path, "weights"))
-                        .weights
-                    else
-                        panic("Animation path/property is invalid.", .{});
-
-                    animation.channels[channel_index] = .{
-                        .sampler = channel_item.sampler orelse panic("Animation channel's sampler is missing.", .{}),
-                        .target = .{
-                            .node = target_item.node orelse panic("Animation target's node is missing.", .{}),
-                            .property = property,
-                        },
-                        .extras = if (channel_item.extras) |e| e.object else null,
-                    };
-                }
-            }
-
-            self.data.animations[i] = animation;
-        }
-    }
-
-    if (raw.samplers.len > 0) {
-        self.data.samplers = try alloc.alloc(TextureSampler, raw.samplers.len);
-        for (raw.samplers, 0..) |item, i| {
-            self.data.samplers[i] = .{
-                .mag_filter = item.magFilter,
-                .min_filter = item.minFilter,
-                .wrap_s = item.wrapS,
-                .wrap_t = item.wrapT orelse item.wrapt,
-                .extras = if (item.extras) |e| e.object else null,
-            };
-        }
-    }
-
-    if (raw.images.len > 0) {
-        self.data.images = try alloc.alloc(Image, raw.images.len);
-        for (raw.images, 0..) |item, i| {
-            self.data.images[i] = .{
-                .name = item.name,
-                .uri = item.uri,
-                .mime_type = item.mimeType,
-                .buffer_view = item.bufferView,
-                .extras = if (item.extras) |e| e.object else null,
-            };
-        }
-    }
-
-    if (raw.extensions) |ext| {
-        if (ext.KHR_lights_punctual) |lp| {
-            if (lp.lights.len > 0) {
-                self.data.lights = try alloc.alloc(Light, lp.lights.len);
-                for (lp.lights, 0..) |item, light_index| {
-                    var light = Light{
-                        .name = item.name,
-                        .color = item.color,
-                        .intensity = item.intensity,
-                        .type = undefined,
-                        .range = item.range,
-                        .spot = null,
-                        .extras = if (item.extras) |e| e.object else null,
-                    };
-
-                    if (item.type) |light_type_str| {
-                        light.type = std.meta.stringToEnum(LightType, light_type_str) orelse panic("Light's type invalid", .{});
-                    }
-
-                    if (item.spot) |spot| {
-                        light.spot = .{
-                            .inner_cone_angle = spot.innerConeAngle,
-                            .outer_cone_angle = spot.outerConeAngle,
-                        };
-                    }
-
-                    self.data.lights[light_index] = light;
-                }
-            }
-        }
-    }
+    try tape_parser_mod.parseGltfJson(&self.data, alloc, gltf_json, tape_parser);
 
     // For each node, fill parent indexes.
     for (self.data.scenes) |scene| {
@@ -783,331 +704,6 @@ fn parseGltfJson(self: *Gltf, gltf_json: []const u8) !void {
         }
     }
 }
-
-fn parseAccessorType(s: []const u8) AccessorType {
-    if (s.len == 6 and mem.eql(u8, s, "SCALAR")) return .scalar;
-    if (s.len == 4) {
-        if (s[0] == 'V' and s[1] == 'E' and s[2] == 'C') {
-            return switch (s[3]) {
-                '2' => .vec2,
-                '3' => .vec3,
-                '4' => .vec4,
-                else => panic("Accessor's type '{s}' is invalid.", .{s}),
-            };
-        }
-        if (s[0] == 'M' and s[1] == 'A' and s[2] == 'T') {
-            return switch (s[3]) {
-                '2' => .mat2x2,
-                '3' => .mat3x3,
-                '4' => .mat4x4,
-                else => panic("Accessor's type '{s}' is invalid.", .{s}),
-            };
-        }
-    }
-    panic("Accessor's type '{s}' is invalid.", .{s});
-}
-
-fn parseAttributeKey(key: []const u8, index: Index) ?Attribute {
-    if (mem.eql(u8, key, "POSITION")) return .{ .position = index };
-    if (mem.eql(u8, key, "NORMAL")) return .{ .normal = index };
-    if (mem.eql(u8, key, "TANGENT")) return .{ .tangent = index };
-    if (mem.startsWith(u8, key, "TEXCOORD_")) return .{ .texcoord = index };
-    if (mem.startsWith(u8, key, "COLOR_")) return .{ .color = index };
-    if (mem.startsWith(u8, key, "JOINTS_")) return .{ .joints = index };
-    if (mem.startsWith(u8, key, "WEIGHTS_")) return .{ .weights = index };
-    return null;
-}
-
-const RawExtras = struct {
-    object: ?json.ObjectMap = null,
-
-    pub fn jsonParse(
-        allocator: Allocator,
-        source: anytype,
-        options: json.ParseOptions,
-    ) json.ParseError(@TypeOf(source.*))!@This() {
-        const val = try json.innerParse(json.Value, allocator, source, options);
-        return .{ .object = if (val == .object) val.object else null };
-    }
-};
-
-const RawAttributes = struct {
-    items: []Attribute = &.{},
-
-    pub fn jsonParse(
-        allocator: Allocator,
-        source: anytype,
-        options: json.ParseOptions,
-    ) json.ParseError(@TypeOf(source.*))!@This() {
-        if (.object_begin != try source.next()) return error.UnexpectedToken;
-
-        var stack_buf: [16]Attribute = undefined;
-        var count: usize = 0;
-        var overflow: ArrayList(Attribute) = .empty;
-        defer overflow.deinit(allocator);
-
-        while (true) {
-            const name_token = try source.nextAllocMax(allocator, .alloc_if_needed, options.max_value_len.?);
-            const key = switch (name_token) {
-                .object_end => break,
-                .string, .allocated_string => |s| s,
-                else => return error.UnexpectedToken,
-            };
-            const val = try json.innerParse(Index, allocator, source, options);
-
-            if (parseAttributeKey(key, val)) |attr| {
-                if (overflow.items.len == 0 and count < stack_buf.len) {
-                    stack_buf[count] = attr;
-                    count += 1;
-                } else {
-                    if (overflow.items.len == 0) {
-                        try overflow.appendSlice(allocator, stack_buf[0..count]);
-                    }
-                    try overflow.append(allocator, attr);
-                }
-            }
-        }
-
-        if (overflow.items.len > 0) {
-            return .{ .items = try overflow.toOwnedSlice(allocator) };
-        }
-        const out = try allocator.alloc(Attribute, count);
-        @memcpy(out, stack_buf[0..count]);
-        return .{ .items = out };
-    }
-};
-
-const RawGltf = struct {
-    asset: ?RawAsset = null,
-    scene: ?Index = null,
-    scenes: []const RawScene = &.{},
-    nodes: []const RawNode = &.{},
-    cameras: []const RawCamera = &.{},
-    skins: []const RawSkin = &.{},
-    meshes: []const RawMesh = &.{},
-    accessors: []const RawAccessor = &.{},
-    bufferViews: []const RawBufferView = &.{},
-    buffers: []const RawBuffer = &.{},
-    materials: []const RawMaterial = &.{},
-    textures: []const RawTexture = &.{},
-    animations: []const RawAnimation = &.{},
-    samplers: []const RawSampler = &.{},
-    images: []const RawImage = &.{},
-    extensions: ?RawRootExtensions = null,
-};
-
-const RawAsset = struct {
-    version: ?[]const u8 = null,
-    generator: ?[]const u8 = null,
-    copyright: ?[]const u8 = null,
-    extras: ?RawExtras = null,
-};
-
-const RawScene = struct {
-    name: ?[]const u8 = null,
-    nodes: ?[]Index = null,
-    extras: ?RawExtras = null,
-};
-
-const RawNode = struct {
-    name: ?[]const u8 = null,
-    mesh: ?Index = null,
-    camera: ?Index = null,
-    skin: ?Index = null,
-    children: []Index = &.{},
-    rotation: [4]f32 = .{ 0, 0, 0, 1 },
-    translation: [3]f32 = .{ 0, 0, 0 },
-    scale: [3]f32 = .{ 1, 1, 1 },
-    matrix: ?[16]f32 = null,
-    extensions: ?struct {
-        KHR_lights_punctual: ?struct {
-            light: ?Index = null,
-        } = null,
-    } = null,
-    extras: ?RawExtras = null,
-};
-
-const RawCamera = struct {
-    name: ?[]const u8 = null,
-    type: ?[]const u8 = null,
-    perspective: ?struct {
-        aspectRatio: ?f32 = null,
-        yfov: ?f32 = null,
-        zfar: ?f32 = null,
-        znear: ?f32 = null,
-    } = null,
-    orthographic: ?struct {
-        xmag: ?f32 = null,
-        ymag: ?f32 = null,
-        zfar: ?f32 = null,
-        znear: ?f32 = null,
-    } = null,
-    extras: ?RawExtras = null,
-};
-
-const RawSkin = struct {
-    name: ?[]const u8 = null,
-    joints: []Index = &.{},
-    skeleton: ?Index = null,
-    inverseBindMatrices: ?Index = null,
-    extras: ?RawExtras = null,
-};
-
-const RawMesh = struct {
-    name: ?[]const u8 = null,
-    primitives: []const RawPrimitive = &.{},
-    extras: ?RawExtras = null,
-};
-
-const RawPrimitive = struct {
-    mode: Mode = .triangles,
-    indices: ?Index = null,
-    material: ?Index = null,
-    attributes: RawAttributes = .{},
-    extras: ?RawExtras = null,
-};
-
-const RawAccessor = struct {
-    componentType: ?ComponentType = null,
-    count: ?usize = null,
-    type: ?[]const u8 = null,
-    normalized: bool = false,
-    bufferView: ?Index = null,
-    byteOffset: usize = 0,
-    extras: ?RawExtras = null,
-};
-
-const RawBufferView = struct {
-    buffer: ?Index = null,
-    byteLength: ?usize = null,
-    byteOffset: usize = 0,
-    byteStride: ?usize = null,
-    target: ?Target = null,
-    extras: ?RawExtras = null,
-};
-
-const RawBuffer = struct {
-    uri: ?[]const u8 = null,
-    byteLength: ?usize = null,
-    extras: ?RawExtras = null,
-};
-
-const RawTextureInfo = struct {
-    index: ?Index = null,
-    texCoord: i32 = 0,
-};
-
-const RawMaterial = struct {
-    name: ?[]const u8 = null,
-    pbrMetallicRoughness: ?struct {
-        baseColorFactor: [4]f32 = .{ 1, 1, 1, 1 },
-        metallicFactor: f32 = 1,
-        roughnessFactor: f32 = 1,
-        baseColorTexture: ?RawTextureInfo = null,
-        metallicRoughnessTexture: ?RawTextureInfo = null,
-    } = null,
-    normalTexture: ?struct {
-        index: ?Index = null,
-        texCoord: i32 = 0,
-        scale: f32 = 1,
-    } = null,
-    emissiveTexture: ?RawTextureInfo = null,
-    occlusionTexture: ?struct {
-        index: ?Index = null,
-        texCoord: i32 = 0,
-        strength: f32 = 1,
-    } = null,
-    alphaMode: ?[]const u8 = null,
-    doubleSided: bool = false,
-    alphaCutoff: f32 = 0.5,
-    emissiveFactor: [3]f32 = .{ 0, 0, 0 },
-    extensions: ?struct {
-        KHR_materials_emissive_strength: ?struct {
-            emissiveStrength: f32 = 1.0,
-        } = null,
-        KHR_materials_ior: ?struct {
-            ior: f32 = 1.5,
-        } = null,
-        KHR_materials_transmission: ?struct {
-            transmissionFactor: f32 = 0.0,
-            transmissionTexture: ?RawTextureInfo = null,
-        } = null,
-        KHR_materials_volume: ?struct {
-            thicknessFactor: f32 = 0.0,
-            thicknessTexture: ?RawTextureInfo = null,
-            attenuationDistance: f32 = math.inf(f32),
-            attenuationColor: [3]f32 = .{ 1, 1, 1 },
-        } = null,
-        KHR_materials_dispersion: ?struct {
-            dispersion: f32 = 0.0,
-        } = null,
-    } = null,
-    extras: ?RawExtras = null,
-};
-
-const RawTexture = struct {
-    source: ?Index = null,
-    sampler: ?Index = null,
-    extensions: ?struct {
-        EXT_texture_webp: ?struct {
-            source: ?Index = null,
-        } = null,
-    } = null,
-    extras: ?RawExtras = null,
-};
-
-const RawAnimation = struct {
-    name: ?[]const u8 = null,
-    samplers: []const struct {
-        input: ?Index = null,
-        output: ?Index = null,
-        interpolation: ?[]const u8 = null,
-        extras: ?RawExtras = null,
-    } = &.{},
-    channels: []const struct {
-        sampler: ?Index = null,
-        target: ?struct {
-            node: ?Index = null,
-            path: ?[]const u8 = null,
-        } = null,
-        extras: ?RawExtras = null,
-    } = &.{},
-    extras: ?RawExtras = null,
-};
-
-const RawSampler = struct {
-    magFilter: ?MagFilter = null,
-    minFilter: ?MinFilter = null,
-    wrapS: WrapMode = .repeat,
-    wrapT: ?WrapMode = null,
-    wrapt: WrapMode = .repeat,
-    extras: ?RawExtras = null,
-};
-
-const RawImage = struct {
-    name: ?[]const u8 = null,
-    uri: ?[]const u8 = null,
-    mimeType: ?[]const u8 = null,
-    bufferView: ?Index = null,
-    extras: ?RawExtras = null,
-};
-
-const RawRootExtensions = struct {
-    KHR_lights_punctual: ?struct {
-        lights: []const struct {
-            name: ?[]const u8 = null,
-            color: [3]f32 = .{ 1, 1, 1 },
-            intensity: f32 = 1,
-            type: ?[]const u8 = null,
-            range: f32 = math.inf(f32),
-            spot: ?struct {
-                innerConeAngle: f32 = 0,
-                outerConeAngle: f32 = math.pi / @as(f32, 4),
-            } = null,
-            extras: ?RawExtras = null,
-        } = &.{},
-    } = null,
-};
 
 fn fillParents(data: *Data, node: *Node, parent_index: Index) void {
     for (node.children) |child_index| {
@@ -1130,7 +726,7 @@ test "gltf.parseGlb" {
 
     try expectEqualSlices(u8, gltf.data.asset.version, "Undefined");
 
-    try gltf.parseGlb(glb_buf);
+    try gltf.parseGlb(glb_buf, null);
 
     const mesh = gltf.data.meshes[0];
     for (mesh.primitives) |primitive| {
@@ -1177,7 +773,7 @@ test "gltf.parseGlbTextured" {
     var gltf = Gltf.init(allocator);
     defer gltf.deinit();
 
-    try gltf.parseGlb(glb_buf);
+    try gltf.parseGlb(glb_buf, null);
 
     const test_to_check = try std.Io.Dir.cwd().readFileAlloc(
         std.testing.io,
@@ -1377,6 +973,196 @@ test "gltf.parse (lights)" {
 
     try expect(gltf.data.nodes[0].light != null);
     try expectEqual(@as(?Index, 0), gltf.data.nodes[0].light);
+}
+
+test "gltf.getSliceFromBufferView (zero-copy) and strided getDataFromBufferView" {
+    const allocator = std.testing.allocator;
+    const expect = std.testing.expect;
+    const expectEqual = std.testing.expectEqual;
+    const expectEqualSlices = std.testing.expectEqualSlices;
+
+    const glb_buf = try std.Io.Dir.cwd().readFileAllocOptions(
+        std.testing.io,
+        "test-samples/box_binary/Box.glb",
+        allocator,
+        .limited(512_000),
+        .@"4",
+        null,
+    );
+    defer allocator.free(glb_buf);
+
+    var gltf = Gltf.init(allocator);
+    defer gltf.deinit();
+    try gltf.parse(glb_buf);
+
+    const pos_index: Index = for (gltf.data.meshes[0].primitives[0].attributes) |attr| {
+        if (attr == .position) break attr.position;
+    } else unreachable;
+    const accessor = gltf.data.accessors[pos_index];
+    const zero_copy = gltf.getSliceFromBufferView(f32, accessor, gltf.glb_binary.?).?;
+    const copied = try gltf.getDataFromBufferView(f32, allocator, accessor, gltf.glb_binary.?);
+    defer allocator.free(copied);
+    try expectEqualSlices(f32, zero_copy, copied);
+
+    // Verify interleaved / strided buffer view returns null for zero-copy and decodes accurately via getDataFromBufferView + TypedAccessorIterator.
+    const Vertex = extern struct { pos: [3]f32, pad: u32, uv: [2]f32 };
+    const verts = [_]Vertex{
+        .{ .pos = .{ 1, 2, 3 }, .pad = 0xDEADBEEF, .uv = .{ 0.25, 0.75 } },
+        .{ .pos = .{ 4, 5, 6 }, .pad = 0xCAFEBABE, .uv = .{ 0.5, 1.0 } },
+        .{ .pos = .{ 7, 8, 9 }, .pad = 0x12345678, .uv = .{ 0.0, 0.5 } },
+    };
+    const bin_bytes = mem.sliceAsBytes(&verts);
+
+    var custom = Gltf.init(allocator);
+    defer custom.deinit();
+    var bvs = [_]BufferView{.{
+        .buffer = 0,
+        .byte_length = bin_bytes.len,
+        .byte_offset = 0,
+        .byte_stride = @sizeOf(Vertex),
+    }};
+    custom.data.buffer_views = &bvs;
+
+    const pos_acc = Accessor{
+        .buffer_view = 0,
+        .byte_offset = 0,
+        .component_type = .float,
+        .type = .vec3,
+        .count = verts.len,
+    };
+    const uv_acc = Accessor{
+        .buffer_view = 0,
+        .byte_offset = 16,
+        .component_type = .float,
+        .type = .vec2,
+        .count = verts.len,
+    };
+
+    try expect(custom.getSliceFromBufferView(f32, pos_acc, bin_bytes) == null);
+
+    const pos_out = try custom.getDataFromBufferView(f32, allocator, pos_acc, bin_bytes);
+    defer allocator.free(pos_out);
+    try expectEqualSlices(f32, &[_]f32{ 1, 2, 3, 4, 5, 6, 7, 8, 9 }, pos_out);
+
+    var uv_it = uv_acc.typedIterator([2]f32, &custom, bin_bytes);
+    try expectEqual([2]f32{ 0.25, 0.75 }, uv_it.peek().?);
+    try expectEqual([2]f32{ 0.25, 0.75 }, uv_it.next().?);
+    try expectEqual([2]f32{ 0.5, 1.0 }, uv_it.next().?);
+    try expectEqual([2]f32{ 0.0, 0.5 }, uv_it.next().?);
+    try expectEqual(@as(?[2]f32, null), uv_it.next());
+}
+
+test "gltf.readNormalizedF32 and readIndicesU32 (SIMD + scalar tail)" {
+    const allocator = std.testing.allocator;
+    const expectApproxEqAbs = std.testing.expectApproxEqAbs;
+    const expectEqualSlices = std.testing.expectEqualSlices;
+
+    var gltf = Gltf.init(allocator);
+    defer gltf.deinit();
+
+    // 19 elements (16 SIMD + 3 tail) for u8 and i8.
+    var u8_data: [19]u8 = undefined;
+    var i8_data: [19]i8 = undefined;
+    for (0..19) |i| {
+        u8_data[i] = @intCast(i * 14);
+        i8_data[i] = if (i == 0) -128 else @intCast(@as(i32, @intCast(i * 14)) - 127);
+    }
+
+    var u16_data: [11]u16 = .{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 65535 };
+    var i16_data: [11]i16 = .{ -32768, -32767, 0, 16384, 32767, -100, 100, 200, -200, 500, 32767 };
+
+    var bvs = [_]BufferView{
+        .{ .buffer = 0, .byte_length = u8_data.len },
+    };
+    gltf.data.buffer_views = &bvs;
+
+    const u8_acc = Accessor{ .buffer_view = 0, .component_type = .unsigned_byte, .type = .scalar, .count = u8_data.len, .normalized = true };
+    const u8_f32 = try gltf.readNormalizedF32(allocator, u8_acc, &u8_data);
+    defer allocator.free(u8_f32);
+    for (u8_data, u8_f32) |raw, got| {
+        try expectApproxEqAbs(@as(f32, @floatFromInt(raw)) / 255.0, got, 1e-6);
+    }
+
+    const i8_acc = Accessor{ .buffer_view = 0, .component_type = .byte, .type = .scalar, .count = i8_data.len, .normalized = true };
+    const i8_f32 = try gltf.readNormalizedF32(allocator, i8_acc, mem.sliceAsBytes(&i8_data));
+    defer allocator.free(i8_f32);
+    try expectApproxEqAbs(@as(f32, -1.0), i8_f32[0], 1e-6); // -128 clamped to -1.0 per glTF 2.0 spec
+    for (i8_data, i8_f32) |raw, got| {
+        const expected = @max(@as(f32, @floatFromInt(raw)) / 127.0, -1.0);
+        try expectApproxEqAbs(expected, got, 1e-6);
+    }
+
+    const u16_acc = Accessor{ .buffer_view = 0, .component_type = .unsigned_short, .type = .scalar, .count = u16_data.len, .normalized = true };
+    const u16_f32 = try gltf.readNormalizedF32(allocator, u16_acc, mem.sliceAsBytes(&u16_data));
+    defer allocator.free(u16_f32);
+    try expectApproxEqAbs(@as(f32, 1.0), u16_f32[10], 1e-6);
+
+    const i16_acc = Accessor{ .buffer_view = 0, .component_type = .short, .type = .scalar, .count = i16_data.len, .normalized = true };
+    const i16_f32 = try gltf.readNormalizedF32(allocator, i16_acc, mem.sliceAsBytes(&i16_data));
+    defer allocator.free(i16_f32);
+    try expectApproxEqAbs(@as(f32, -1.0), i16_f32[0], 1e-6); // -32768 clamped to -1.0
+
+    const idx_u16 = try gltf.readIndicesU32(allocator, u16_acc, mem.sliceAsBytes(&u16_data));
+    defer allocator.free(idx_u16);
+    try expectEqualSlices(u32, &[_]u32{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 65535 }, idx_u16);
+
+    const idx_u8 = try gltf.readIndicesU32(allocator, u8_acc, &u8_data);
+    defer allocator.free(idx_u8);
+    for (u8_data, idx_u8) |raw, got| {
+        try std.testing.expectEqual(@as(u32, raw), got);
+    }
+}
+
+test "gltf.parseWithParser and reset reuse" {
+    const allocator = std.testing.allocator;
+    const buf = try std.Io.Dir.cwd().readFileAllocOptions(
+        std.testing.io,
+        "test-samples/rigged_simple/RiggedSimple.gltf",
+        allocator,
+        .limited(512_000),
+        .@"4",
+        null,
+    );
+    defer allocator.free(buf);
+
+    const parser = try TapeParser.init(allocator, .{});
+    defer parser.deinit();
+
+    var gltf = Gltf.init(allocator);
+    defer gltf.deinit();
+
+    for (0..3) |_| {
+        gltf.reset();
+        try gltf.parseWithParser(buf, parser);
+        try std.testing.expectEqualSlices(u8, "2.0", gltf.data.asset.version);
+        try std.testing.expectEqual(@as(usize, 1), gltf.data.skins.len);
+    }
+}
+
+test "helpers.recompose and mul accuracy" {
+    const t: Vec3 = .{ 3.5, -2.0, 10.25 };
+    // 90 deg rotation around Z: (0, 0, sin(45), cos(45))
+    const s45 = @sqrt(0.5);
+    const r: Quat = .{ 0.0, 0.0, s45, s45 };
+    const s: Vec3 = .{ 2.0, 3.0, 4.0 };
+
+    const m = helpers.recompose(t, r, s);
+    // Expected column 0: (0, 2, 0, 0), column 1: (-3, 0, 0, 0), column 2: (0, 0, 4, 0), column 3: (3.5, -2, 10.25, 1)
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), m[0][0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), m[0][1], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, -3.0), m[1][0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), m[1][1], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0), m[2][2], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 3.5), m[3][0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, -2.0), m[3][1], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 10.25), m[3][2], 1e-5);
+
+    const id_mul = helpers.mul(helpers.identity, m);
+    for (0..4) |c| {
+        for (0..4) |row| {
+            try std.testing.expectApproxEqAbs(m[c][row], id_mul[c][row], 1e-5);
+        }
+    }
 }
 
 test "gltf refAllDecls" {
