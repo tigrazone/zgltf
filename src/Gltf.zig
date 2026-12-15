@@ -1,4 +1,4 @@
-﻿///
+///
 /// glTFв„ў 2.0 Specification is available here:
 /// https://www.khronos.org/registry/glTF/specs/2.0/glTF-2.0.html
 ///
@@ -41,6 +41,7 @@ pub const AccessorType = types.AccessorType;
 pub const AccessorIterator = types.AccessorIterator;
 pub const TypedAccessorIterator = types.TypedAccessorIterator;
 pub const TapeParser = simdjson.TapeParser;
+pub const MappedFile = @import("mapped_file.zig");
 pub const BufferView = types.BufferView;
 pub const Buffer = types.Buffer;
 pub const Primitive = types.Primitive;
@@ -207,6 +208,34 @@ pub fn debugPrint(self: *const Gltf) void {
     }
 }
 
+/// Zero-copy OS memory-map an external `.bin` file referenced by `self.data.buffers[buffer_index].uri`.
+/// Returns an error if the buffer has no URI or uses an embedded `data:` URI (use `decodeBase64DataUri` for those).
+pub fn mapBuffer(
+    self: *const Gltf,
+    buffer_index: Index,
+    base_dir: std.Io.Dir,
+    io: std.Io,
+    options: MappedFile.Options,
+) !MappedFile {
+    const uri = self.data.buffers[buffer_index].uri orelse return error.MissingBufferUri;
+    if (mem.startsWith(u8, uri, "data:")) return error.EmbeddedDataUri;
+    return try MappedFile.open(base_dir, io, uri, options);
+}
+
+/// Fast Base64 decoder for embedded glTF `data:<mime>;base64,<payload>` buffer URIs.
+/// Returns `null` if `uri` is not a Base64 data URI; otherwise returns a 4-byte aligned owned buffer.
+pub fn decodeBase64DataUri(allocator: Allocator, uri: []const u8) !?[]align(4) u8 {
+    if (!mem.startsWith(u8, uri, "data:")) return null;
+    const marker = ";base64,";
+    const marker_pos = mem.indexOf(u8, uri, marker) orelse return null;
+    const payload = uri[marker_pos + marker.len ..];
+    const decoded_len = try std.base64.standard.Decoder.calcSizeForSlice(payload);
+    const out = try allocator.alignedAlloc(u8, .@"4", decoded_len);
+    errdefer allocator.free(out);
+    try std.base64.standard.Decoder.decode(out, payload);
+    return out;
+}
+
 /// Zero-copy O(1) view into a tightly-packed, properly-aligned glTF BufferView.
 /// Returns `null` if the buffer view is interleaved (`byte_stride` != element byte size),
 /// unaligned for `T`, or on a big-endian host.
@@ -307,10 +336,36 @@ fn copyStrided(
     byte_stride: usize,
 ) void {
     const elem_bytes = N * @sizeOf(T);
+    const stride4 = byte_stride * 4;
     var src_ptr = src_bytes.ptr;
     var dst_ptr = dst.ptr;
-    for (0..count) |_| {
-        @memcpy(mem.sliceAsBytes(dst_ptr[0..N]), src_ptr[0..elem_bytes]);
+    var i: usize = 0;
+
+    // 4x unrolled register loads/stores to maximize memory-level parallelism on interleaved buffers.
+    while (i + 4 <= count) : (i += 4) {
+        if (i + 12 <= count) {
+            @prefetch(src_ptr + byte_stride * 8, .{ .rw = .read, .locality = 1, .cache = .data });
+        }
+        var t0: [N]T = undefined;
+        var t1: [N]T = undefined;
+        var t2: [N]T = undefined;
+        var t3: [N]T = undefined;
+        @memcpy(mem.sliceAsBytes(&t0), src_ptr[0..elem_bytes]);
+        @memcpy(mem.sliceAsBytes(&t1), (src_ptr + byte_stride)[0..elem_bytes]);
+        @memcpy(mem.sliceAsBytes(&t2), (src_ptr + byte_stride * 2)[0..elem_bytes]);
+        @memcpy(mem.sliceAsBytes(&t3), (src_ptr + byte_stride * 3)[0..elem_bytes]);
+        dst_ptr[0..N].* = t0;
+        dst_ptr[N .. 2 * N].* = t1;
+        dst_ptr[2 * N .. 3 * N].* = t2;
+        dst_ptr[3 * N .. 4 * N].* = t3;
+        src_ptr += stride4;
+        dst_ptr += 4 * N;
+    }
+
+    while (i < count) : (i += 1) {
+        var tmp: [N]T = undefined;
+        @memcpy(mem.sliceAsBytes(&tmp), src_ptr[0..elem_bytes]);
+        dst_ptr[0..N].* = tmp;
         src_ptr += byte_stride;
         dst_ptr += N;
     }
@@ -386,13 +441,24 @@ pub fn readNormalizedF32Into(
     const norm = accessor.normalized;
 
     if (byte_stride == elem_bytes and comptime builtin.cpu.arch.endian() == .little) {
-        switch (accessor.component_type) {
-            .unsigned_byte => decodeTightIntToF32(u8, 16, dst, src_bytes, norm, 1.0 / 255.0, false),
-            .byte => decodeTightIntToF32(i8, 16, dst, src_bytes, norm, 1.0 / 127.0, true),
-            .unsigned_short => decodeTightIntToF32(u16, 8, dst, src_bytes, norm, 1.0 / 65535.0, false),
-            .short => decodeTightIntToF32(i16, 8, dst, src_bytes, norm, 1.0 / 32767.0, true),
-            .unsigned_integer => decodeTightIntToF32(u32, 8, dst, src_bytes, false, 1.0, false),
-            .float => unreachable,
+        if (norm) {
+            switch (accessor.component_type) {
+                .unsigned_byte => decodeTightIntToF32(u8, 16, true, 1.0 / 255.0, false, dst, src_bytes),
+                .byte => decodeTightIntToF32(i8, 16, true, 1.0 / 127.0, true, dst, src_bytes),
+                .unsigned_short => decodeTightIntToF32(u16, 8, true, 1.0 / 65535.0, false, dst, src_bytes),
+                .short => decodeTightIntToF32(i16, 8, true, 1.0 / 32767.0, true, dst, src_bytes),
+                .unsigned_integer => decodeTightIntToF32(u32, 8, false, 1.0, false, dst, src_bytes),
+                .float => unreachable,
+            }
+        } else {
+            switch (accessor.component_type) {
+                .unsigned_byte => decodeTightIntToF32(u8, 16, false, 1.0, false, dst, src_bytes),
+                .byte => decodeTightIntToF32(i8, 16, false, 1.0, false, dst, src_bytes),
+                .unsigned_short => decodeTightIntToF32(u16, 8, false, 1.0, false, dst, src_bytes),
+                .short => decodeTightIntToF32(i16, 8, false, 1.0, false, dst, src_bytes),
+                .unsigned_integer => decodeTightIntToF32(u32, 8, false, 1.0, false, dst, src_bytes),
+                .float => unreachable,
+            }
         }
         return;
     }
@@ -436,11 +502,11 @@ pub fn readNormalizedF32Into(
 fn decodeTightIntToF32(
     comptime SrcT: type,
     comptime VLen: usize,
-    dst: []f32,
-    src_bytes: []const u8,
-    normalized: bool,
+    comptime normalized: bool,
     comptime scale: f32,
     comptime clamp_signed: bool,
+    dst: []f32,
+    src_bytes: []const u8,
 ) void {
     const VecSrc = @Vector(VLen, SrcT);
     const VecF32 = @Vector(VLen, f32);
@@ -450,11 +516,31 @@ fn decodeTightIntToF32(
 
     var i: usize = 0;
     const total = dst.len;
+
+    // 2x unrolled SIMD loop (branchless at runtime since `normalized` is comptime).
+    while (i + 2 * VLen <= total) : (i += 2 * VLen) {
+        var c0: [VLen]SrcT = undefined;
+        var c1: [VLen]SrcT = undefined;
+        @memcpy(mem.sliceAsBytes(&c0), src_bytes[i * @sizeOf(SrcT) ..][0..chunk_bytes]);
+        @memcpy(mem.sliceAsBytes(&c1), src_bytes[(i + VLen) * @sizeOf(SrcT) ..][0..chunk_bytes]);
+        var f0: VecF32 = @floatFromInt(@as(VecSrc, c0));
+        var f1: VecF32 = @floatFromInt(@as(VecSrc, c1));
+        if (normalized) {
+            f0 *= scale_vec;
+            f1 *= scale_vec;
+            if (clamp_signed) {
+                f0 = @max(f0, neg_one);
+                f1 = @max(f1, neg_one);
+            }
+        }
+        dst[i..][0..VLen].* = f0;
+        dst[i + VLen ..][0..VLen].* = f1;
+    }
+
     while (i + VLen <= total) : (i += VLen) {
         var chunk: [VLen]SrcT = undefined;
         @memcpy(mem.sliceAsBytes(&chunk), src_bytes[i * @sizeOf(SrcT) ..][0..chunk_bytes]);
-        const v_src: VecSrc = chunk;
-        var v_f32: VecF32 = @floatFromInt(v_src);
+        var v_f32: VecF32 = @floatFromInt(@as(VecSrc, chunk));
         if (normalized) {
             v_f32 *= scale_vec;
             if (clamp_signed) v_f32 = @max(v_f32, neg_one);
@@ -538,12 +624,18 @@ fn widenTightIndices(comptime SrcT: type, comptime VLen: usize, dst: []u32, src_
 
     var i: usize = 0;
     const total = dst.len;
+    while (i + 2 * VLen <= total) : (i += 2 * VLen) {
+        var c0: [VLen]SrcT = undefined;
+        var c1: [VLen]SrcT = undefined;
+        @memcpy(mem.sliceAsBytes(&c0), src_bytes[i * @sizeOf(SrcT) ..][0..chunk_bytes]);
+        @memcpy(mem.sliceAsBytes(&c1), src_bytes[(i + VLen) * @sizeOf(SrcT) ..][0..chunk_bytes]);
+        dst[i..][0..VLen].* = @as(VecU32, @as(VecSrc, c0));
+        dst[i + VLen ..][0..VLen].* = @as(VecU32, @as(VecSrc, c1));
+    }
     while (i + VLen <= total) : (i += VLen) {
         var chunk: [VLen]SrcT = undefined;
         @memcpy(mem.sliceAsBytes(&chunk), src_bytes[i * @sizeOf(SrcT) ..][0..chunk_bytes]);
-        const v_src: VecSrc = chunk;
-        const v_u32: VecU32 = v_src;
-        dst[i..][0..VLen].* = v_u32;
+        dst[i..][0..VLen].* = @as(VecU32, @as(VecSrc, chunk));
     }
     while (i < total) : (i += 1) {
         var raw: SrcT = undefined;
@@ -1162,6 +1254,81 @@ test "helpers.recompose and mul accuracy" {
         for (0..4) |row| {
             try std.testing.expectApproxEqAbs(m[c][row], id_mul[c][row], 1e-5);
         }
+    }
+}
+
+test "gltf.MappedFile zero-copy glb and external .bin mapBuffer" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+
+    // 1) Zero-copy memory-mapped .glb
+    var mapped_glb = try MappedFile.open(cwd, io, "test-samples/box_binary/Box.glb", .{});
+    defer mapped_glb.close(io);
+
+    var gltf_glb = Gltf.init(allocator);
+    defer gltf_glb.deinit();
+    try gltf_glb.parse(mapped_glb.bytes());
+
+    const glb_pos_idx: Index = for (gltf_glb.data.meshes[0].primitives[0].attributes) |attr| {
+        if (attr == .position) break attr.position;
+    } else unreachable;
+    const glb_pos = gltf_glb.getSliceFromBufferView(f32, gltf_glb.data.accessors[glb_pos_idx], gltf_glb.glb_binary.?).?;
+    try std.testing.expectEqual(@as(usize, 72), glb_pos.len);
+
+    // 2) Zero-copy memory-mapped .gltf + external .bin via mapBuffer
+    var box_dir = try cwd.openDir(io, "test-samples/box", .{});
+    defer box_dir.close(io);
+
+    var mapped_gltf = try MappedFile.open(box_dir, io, "Box.gltf", .{});
+    defer mapped_gltf.close(io);
+
+    var gltf = Gltf.init(allocator);
+    defer gltf.deinit();
+    try gltf.parse(mapped_gltf.bytes());
+
+    var mapped_bin = try gltf.mapBuffer(0, box_dir, io, .{ .populate = true });
+    defer mapped_bin.close(io);
+
+    const pos_idx: Index = for (gltf.data.meshes[0].primitives[0].attributes) |attr| {
+        if (attr == .position) break attr.position;
+    } else unreachable;
+    const bin_pos = gltf.getSliceFromBufferView(f32, gltf.data.accessors[pos_idx], mapped_bin.bytes()).?;
+    try std.testing.expectEqualSlices(f32, glb_pos, bin_pos);
+}
+
+test "gltf.decodeBase64DataUri and 4x unrolled strided copy" {
+    const allocator = std.testing.allocator;
+
+    // Base64 of bytes { 0x00, 0x00, 0x80, 0x3F } = f32(1.0) little-endian -> "AACAPw=="
+    const decoded = (try Gltf.decodeBase64DataUri(allocator, "data:application/octet-stream;base64,AACAPw==")).?;
+    defer allocator.free(decoded);
+    const floats = mem.bytesAsSlice(f32, decoded);
+    try std.testing.expectEqual(@as(f32, 1.0), floats[0]);
+    try std.testing.expect((try Gltf.decodeBase64DataUri(allocator, "Box0.bin")) == null);
+
+    // 23 interleaved vertices (exercises 4x unroll + prefetch + remainder tail)
+    const Vertex = extern struct { pos: [3]f32, pad: [5]u32 }; // stride = 32 bytes
+    var verts: [23]Vertex = undefined;
+    for (&verts, 0..) |*v, i| {
+        const f: f32 = @floatFromInt(i);
+        v.* = .{ .pos = .{ f, f + 1, f + 2 }, .pad = .{ 0, 1, 2, 3, 4 } };
+    }
+    const bin_bytes = mem.sliceAsBytes(&verts);
+
+    var g = Gltf.init(allocator);
+    defer g.deinit();
+    var bvs = [_]BufferView{.{ .buffer = 0, .byte_length = bin_bytes.len, .byte_stride = @sizeOf(Vertex) }};
+    g.data.buffer_views = &bvs;
+    const acc = Accessor{ .buffer_view = 0, .component_type = .float, .type = .vec3, .count = verts.len };
+
+    const out = try g.getDataFromBufferView(f32, allocator, acc, bin_bytes);
+    defer allocator.free(out);
+    for (0..verts.len) |i| {
+        const f: f32 = @floatFromInt(i);
+        try std.testing.expectEqual(f, out[i * 3 + 0]);
+        try std.testing.expectEqual(f + 1, out[i * 3 + 1]);
+        try std.testing.expectEqual(f + 2, out[i * 3 + 2]);
     }
 }
 

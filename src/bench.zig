@@ -168,6 +168,39 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("3) SIMD Batch Decoders (1,000,000 u16 elements):\n", .{});
     std.debug.print("   readNormalizedF32 (u16->f32): {d:7.3} ms ({d:.1} M elems/s) [last={d:.3}]\n", .{ norm_ms, 1000.0 / norm_ms, norm_out[elem_count - 1] });
     std.debug.print("   readIndicesU32    (u16->u32): {d:7.3} ms ({d:.1} M elems/s) [last={}]\n\n", .{ idx_ms, 1000.0 / idx_ms, idx_out[elem_count - 1] });
+
+    // -------------------------------------------------------------------------
+    // 4. Interleaved Buffer De-interleaving (500,000 vertices, stride = 32B -> vec3 f32)
+    // -------------------------------------------------------------------------
+    const Vertex32 = extern struct { pos: [3]f32, norm: [3]f32, uv: [2]f32 };
+    const interleaved = try allocator.alloc(Vertex32, vertex_count);
+    defer allocator.free(interleaved);
+    for (interleaved, 0..) |*v, i| {
+        const f: f32 = @floatFromInt(i % 1024);
+        v.* = .{ .pos = .{ f, f + 1, f + 2 }, .norm = .{ 0, 1, 0 }, .uv = .{ 0.5, 0.5 } };
+    }
+    const inter_bytes = std.mem.sliceAsBytes(interleaved);
+    bvs[0] = .{ .buffer = 0, .byte_length = inter_bytes.len, .byte_stride = @sizeOf(Vertex32) };
+    const inter_acc = Gltf.Accessor{
+        .buffer_view = 0,
+        .component_type = .float,
+        .type = .vec3,
+        .count = vertex_count,
+    };
+
+    const dst_strided = try allocator.alloc(f32, vertex_count * 3);
+    defer allocator.free(dst_strided);
+
+    const strided_iters: usize = 30;
+    const st0 = std.Io.Clock.awake.now(io);
+    for (0..strided_iters) |_| {
+        bin_gltf.getDataFromBufferViewInto(f32, dst_strided, inter_acc, inter_bytes);
+    }
+    const st1 = std.Io.Clock.awake.now(io);
+    const strided_ms = @as(f64, @floatFromInt(st0.durationTo(st1).toNanoseconds())) / (@as(f64, strided_iters) * 1e6);
+    const strided_gb_s = (@as(f64, @floatFromInt(inter_bytes.len)) / (1024.0 * 1024.0 * 1024.0)) / (strided_ms / 1000.0);
+    std.debug.print("4) Interleaved Strided Extract (500k verts, 16 MB stride=32B -> 6 MB vec3, {} iters):\n", .{strided_iters});
+    std.debug.print("   4x unrolled copyStrided     : {d:7.3} ms ({d:.2} GB/s scanned) [last={d:.0}]\n\n", .{ strided_ms, strided_gb_s, dst_strided[vertex_count * 3 - 1] });
 }
 
 fn generateLargeGltfJson(allocator: std.mem.Allocator, num_nodes: usize, num_meshes: usize, num_materials: usize) ![]u8 {
