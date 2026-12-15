@@ -2,8 +2,13 @@
     .name = .zgltf,
     .version = "0.1.0",
     .fingerprint = 0x7dfe8a1202907eb1,
-    .minimum_zig_version = "0.15.1",
-    .dependencies = .{},
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .simdjson = .{
+            .url = "https://github.com/ephraimkunz/simdjson-zig/archive/refs/tags/0.1.0.tar.gz",
+            .hash = "simdjson-0.1.0-fzg2BfRd4gCfDMzBLzNLvXLTGv6A3sL45Vl2zZWCbftA",
+        },
+    },
     .paths = .{
         ".github",
         ".gitignore",

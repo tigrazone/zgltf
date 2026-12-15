@@ -2,3 +2,4 @@
 build_runner.zig
 .DS_Store
 zig-out
+zig-pkg

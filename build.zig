@@ -4,10 +4,18 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    const simdjson_dep = b.dependency("simdjson", .{
+        .target = target,
+        .optimize = optimize,
+    });
+
     const mod = b.addModule("zgltf", .{
         .root_source_file = b.path("src/zgltf.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{
+            .{ .name = "simdjson", .module = simdjson_dep.module("simdjson") },
+        },
     });
 
     const tests = b.addTest(.{
